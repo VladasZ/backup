@@ -537,21 +537,22 @@ impl State {
                 if record.completed_at.is_some() {
                     continue;
                 }
-                let mut pending_destinations = 0usize;
-                for ((id, _), delivery) in &deliveries {
+                let mut pending = Vec::new();
+                for ((id, destination), delivery) in &deliveries {
                     if *id != run_id {
                         continue;
                     }
                     let delivery: DeliveryRecord = decode(delivery)?;
                     if !delivery.delivered {
-                        pending_destinations += 1;
+                        pending.push(destination.clone());
                     }
                 }
                 lines.push(StatusLine {
                     job: record.job.name,
                     archive: record.archive_name,
                     created_at: timestamp(record.created_at, "run timestamp")?,
-                    pending_destinations,
+                    pending_destinations: pending.len(),
+                    pending,
                 });
             }
             lines.sort_by_key(|line| line.created_at);

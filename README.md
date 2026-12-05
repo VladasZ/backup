@@ -353,8 +353,8 @@ print their log lines to stderr.
 backup status
 ```
 
-Status lists archives with undelivered destinations. It does not show the
-operating system service status.
+Status lists archives with undelivered destinations, and which destinations
+still wait for each. It does not show the operating system service status.
 
 ### Show completed backups
 
@@ -381,12 +381,18 @@ backup health
 Health exits with code 0 when everything is fine and 1 otherwise, so a cron
 job or monitor can watch it. It reports a problem when the daemon is not
 running, when a job's latest scheduled slot has not completed within one hour,
-when a delivery has been pending for over one hour, or when a job that is no
+when a delivery to a local folder has been pending for over one hour, when a
+delivery to an `ssh://` destination has been pending for over 25 hours, or
+when a job that is no
 longer in the configuration still has pending deliveries. It also reports a
 destination that has gone more than 8 days without a verify, damage the last
 verify could not repair, an old archive that could not be imported, and a
 newest backup that is less than half the size of the one before it. There is no
 setting for any of these limits.
+
+An `ssh://` destination may be a machine that is off most of the day and is
+started once a day to take the copies of that day, so its copies may wait one
+day before that is a problem.
 
 While a backup, delivery, restore, verify, or import is running, the grace period is 24 hours
 instead of one hour, so a run that takes several hours does not report as a

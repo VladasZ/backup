@@ -9,6 +9,7 @@ use serde::Serialize;
 use crate::archive::parse_archive_name;
 use crate::config::Config;
 use crate::daemon::unhandled_slot;
+use crate::location::Location;
 use crate::lock::is_locked;
 use crate::maintenance::VERIFY_EVERY_DAYS;
 use crate::state::{HistoryLine, State};
@@ -20,6 +21,11 @@ const GRACE_SECONDS: i64 = 3600;
 // The queue is serial, so other jobs are merely waiting behind it. The longer
 // limit still catches an operation that is truly wedged.
 const BUSY_GRACE_SECONDS: i64 = 24 * 3600;
+
+// A destination over ssh is a machine that is off when nothing needs it,
+// like a bee of the beekeeper power loop, started once a day to take the
+// copies of that day. Its copies may wait 1 day before that is a fault.
+const REMOTE_GRACE_SECONDS: i64 = 25 * 3600;
 
 // A destination is verified every week. One day more before it counts as a
 // problem leaves room for a verify that waited behind backups.
@@ -71,10 +77,15 @@ pub fn check(
             ));
         }
         for line in pending.iter().filter(|line| line.job == job.name) {
-            if now - line.created_at > grace {
+            let late = line
+                .pending
+                .iter()
+                .filter(|destination| now - line.created_at > grace_for(destination, grace))
+                .count();
+            if late > 0 {
                 problems.push(format!(
-                    "{} destination(s) still pending for archive {}",
-                    line.pending_destinations, line.archive
+                    "{late} destination(s) still pending for archive {}",
+                    line.archive
                 ));
             }
         }
@@ -136,6 +147,13 @@ pub fn check(
         busy,
         jobs,
     })
+}
+
+fn grace_for(destination: &str, grace: Duration) -> Duration {
+    match destination.parse::<Location>() {
+        Ok(Location::Ssh(_)) => grace.max(Duration::seconds(REMOTE_GRACE_SECONDS)),
+        Ok(Location::Local(_)) | Err(_) => grace,
+    }
 }
 
 // A backup much smaller than the one before usually means data went missing
@@ -264,6 +282,56 @@ mod tests {
         let report = check(&config(), &state, &lock, &operation, now).unwrap();
         assert!(!report.jobs[0].healthy);
         assert!(report.jobs[0].problems[0].contains("still pending"));
+    }
+
+    // The failure this prevents: health red all day while the bees of the
+    // power loop are off on purpose and their copies wait for the window.
+    #[test]
+    fn a_copy_for_an_ssh_destination_may_wait_a_day_and_a_local_one_may_not() {
+        let temporary = tempdir().unwrap();
+        let mut state = State::open(&temporary.path().join("state.redb")).unwrap();
+        let lock = temporary.path().join("daemon.lock");
+        let operation = temporary.path().join("operation.lock");
+        let now = Utc.with_ymd_and_hms(2026, 8, 28, 12, 0, 0).unwrap();
+        state
+            .set_last_scheduled(
+                "documents",
+                Utc.with_ymd_and_hms(2026, 8, 28, 2, 0, 0).unwrap(),
+            )
+            .unwrap();
+        let mut remote_config = config();
+        let remote: Location = "ssh://tc4/home/vladas/backups".parse().unwrap();
+        remote_config.jobs[0].destinations = vec![remote.clone()];
+        let job = remote_config.jobs[0].clone();
+        let archive = |hours: i64| Artifact {
+            name: format!("documents-{hours}.tar"),
+            checksum: "abc".to_owned(),
+            size: 12,
+            created_at: now - Duration::hours(hours),
+        };
+        state.register_run(&archive(20), &job, &[]).unwrap();
+        let report = check(&remote_config, &state, &lock, &operation, now).unwrap();
+        assert!(report.jobs[0].healthy, "{:?}", report.jobs[0].problems);
+        assert_eq!(state.status().unwrap()[0].pending, [remote.to_string()]);
+
+        state.register_run(&archive(26), &job, &[]).unwrap();
+        let report = check(&remote_config, &state, &lock, &operation, now).unwrap();
+        assert!(!report.jobs[0].healthy);
+        assert_eq!(report.jobs[0].problems.len(), 1);
+
+        let local = config();
+        let job = local.jobs[0].clone();
+        let temporary = tempdir().unwrap();
+        let mut state = State::open(&temporary.path().join("state.redb")).unwrap();
+        state
+            .set_last_scheduled(
+                "documents",
+                Utc.with_ymd_and_hms(2026, 8, 28, 2, 0, 0).unwrap(),
+            )
+            .unwrap();
+        state.register_run(&archive(2), &job, &[]).unwrap();
+        let report = check(&local, &state, &lock, &operation, now).unwrap();
+        assert!(!report.jobs[0].healthy);
     }
 
     fn line(archive: &str, size: u64, hours_ago: i64) -> HistoryLine {

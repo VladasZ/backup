@@ -69,6 +69,8 @@ pub struct StatusLine {
     pub archive: String,
     pub created_at: DateTime<Utc>,
     pub pending_destinations: usize,
+    /// The destinations that still wait for this archive.
+    pub pending: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
