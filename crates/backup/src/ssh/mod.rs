@@ -6,6 +6,7 @@ mod stall;
 use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 use std::path::Path;
+use std::process::Stdio;
 
 use anyhow::{Context, Error, Result, anyhow, bail};
 use serde_json::Value;
@@ -30,6 +31,18 @@ use session::{Session, SshStream, read_response, simple_request};
 pub use sink::{SshRepair, SshSink};
 
 const RESTORE_FRAME: usize = 1024 * 1024;
+
+/// True when the machine of `remote` answers on ssh. A destination can be a
+/// machine that is off on purpose, like a bee of a power loop.
+pub fn answers(remote: &SshLocation) -> bool {
+    let mut command = session::ssh_base(remote);
+    command
+        .arg("true")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command.status().is_ok_and(|status| status.success())
+}
 
 pub fn validate_agent(remote: &SshLocation) -> Result<()> {
     let response: PingResponse = simple_request(remote, &AgentRequest::Ping)?;

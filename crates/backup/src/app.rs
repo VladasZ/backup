@@ -14,6 +14,7 @@ use crate::health::{self, HealthReport};
 use crate::lock::AppLock;
 use crate::logging;
 use crate::logs;
+use crate::maintenance::due_verifies;
 use crate::operations::{self, ArchiveEntry};
 use crate::output::{self, Format};
 use crate::paths::AppPaths;
@@ -87,10 +88,14 @@ fn execute(cli: Cli) -> Result<ExitCode> {
         }
         Command::Status => {
             let runner = Runner::new(Config::load(&paths.config)?, paths)?;
-            let lines = runner.state.status()?;
+            let archives = runner.state.status()?;
+            let verify_due = due_verifies(&runner.config, &runner.state, Utc::now())?;
             match output::format() {
-                Format::Json => output::emit_result(&lines)?,
-                Format::Text => print_status(&lines),
+                Format::Json => output::emit_result(&StatusReport {
+                    archives,
+                    verify_due,
+                })?,
+                Format::Text => print_status(&archives, &verify_due),
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -312,7 +317,18 @@ struct ForgetReport {
     cancelled: Vec<String>,
 }
 
-fn print_status(lines: &[StatusLine]) {
+/// The archives that still wait for a destination, and the destinations
+/// whose verify is due.
+#[derive(Serialize)]
+struct StatusReport {
+    archives: Vec<StatusLine>,
+    verify_due: Vec<String>,
+}
+
+fn print_status(lines: &[StatusLine], verify_due: &[String]) {
+    for destination in verify_due {
+        println!("verify due: {destination}");
+    }
     if lines.is_empty() {
         println!("no pending deliveries");
         return;

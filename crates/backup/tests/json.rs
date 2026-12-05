@@ -46,6 +46,12 @@ struct RunData {
 struct StatusRow {}
 
 #[derive(Debug, Deserialize)]
+struct StatusData {
+    archives: Vec<StatusRow>,
+    verify_due: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct ListRow {
     destination: String,
     name: String,
@@ -181,9 +187,10 @@ fn json_status_list_and_verify_report_structured_data() {
     sandbox.run(&["run", "documents"]);
 
     let status = sandbox.run(&["--json", "status"]);
-    let envelope: Envelope<Vec<StatusRow>> = parse(&stdout_lines(&status)[0]);
+    let envelope: Envelope<StatusData> = parse(&stdout_lines(&status)[0]);
     assert!(envelope.ok);
-    assert!(envelope.data.is_empty());
+    assert!(envelope.data.archives.is_empty());
+    assert!(envelope.data.verify_due.is_empty());
 
     let list = sandbox.run(&["--json", "list", "documents"]);
     let envelope: Envelope<Vec<ListRow>> = parse(&stdout_lines(&list)[0]);

@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
@@ -34,6 +36,10 @@ pub struct Runner {
     pub config: Config,
     pub paths: AppPaths,
     pub state: State,
+    /// When a copy last reached each destination, in memory only. A verify
+    /// that waits for a destination that did not answer runs as soon as one
+    /// did, see `maintenance`.
+    reached: Mutex<HashMap<String, DateTime<Utc>>>,
 }
 
 impl Runner {
@@ -44,7 +50,18 @@ impl Runner {
             config,
             paths,
             state,
+            reached: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn reached_at(&self, destination: &Location) -> Option<DateTime<Utc>> {
+        let reached = self.reached.lock().unwrap_or_else(PoisonError::into_inner);
+        reached.get(&destination.to_string()).copied()
+    }
+
+    fn note_reached(&self, destination: &Location) {
+        let mut reached = self.reached.lock().unwrap_or_else(PoisonError::into_inner);
+        reached.insert(destination.to_string(), Utc::now());
     }
 
     pub fn run_named(&mut self, name: &str) -> Result<RunReport> {
@@ -156,6 +173,7 @@ impl Runner {
         for result in &results {
             match &result.status {
                 DeliveryStatus::Delivered => {
+                    self.note_reached(&result.destination);
                     info!(job = job.name, destination = %result.destination, archive = recipe.name, "destination completed");
                     emit(&Event::DestinationCompleted {
                         destination: result.destination.to_string(),
@@ -234,6 +252,7 @@ impl Runner {
             Ok(()) => {
                 self.state
                     .mark_delivered(pending.run_id, &pending.destination)?;
+                self.note_reached(&pending.destination);
                 info!(
                     job = pending.job.name,
                     destination = %pending.destination,

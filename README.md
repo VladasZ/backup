@@ -354,7 +354,8 @@ backup status
 ```
 
 Status lists archives with undelivered destinations, and which destinations
-still wait for each. It does not show the operating system service status.
+still wait for each, and the destinations whose verify is due. It does not
+show the operating system service status.
 
 ### Show completed backups
 
@@ -497,7 +498,11 @@ named backup is also rebuilt from each destination alone and read as a TAR.
 `--archive latest` resolves the newest backup per job.
 
 The daemon runs the same verify on every destination once a week, between
-scheduled backups.
+scheduled backups. Before it verifies an `ssh://` destination it checks that
+the machine answers. One that does not answer is neither a problem nor counted
+as verified, its verify waits an hour, or less when a copy reached it in the
+meantime. A verify that ended in an error is tried again after an hour, not a
+week.
 
 ### Export
 
