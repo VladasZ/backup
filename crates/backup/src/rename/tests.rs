@@ -46,7 +46,7 @@ impl Setup {
             source: Location::Local(self.source.clone()),
             destinations: destinations
                 .iter()
-                .map(|path| Location::Local(path.clone()))
+                .map(|path| Location::Local(path.clone()).into())
                 .collect(),
             cron: "0 3 * * *".to_owned(),
             retention: None,
@@ -92,7 +92,7 @@ impl Setup {
             job.destinations
                 .iter()
                 .map(|destination| DeliveryResult {
-                    destination: destination.clone(),
+                    destination: destination.location.clone(),
                     status: DeliveryStatus::Delivered,
                 })
                 .collect()
@@ -137,7 +137,7 @@ fn a_rename_moves_the_store_and_its_backups_still_restore() {
         .unwrap();
     setup
         .state
-        .set_last_verified(&job.destinations[0], slot)
+        .set_last_verified(&job.destinations[0].location, slot)
         .unwrap();
 
     let report = rename(
@@ -165,7 +165,7 @@ fn a_rename_moves_the_store_and_its_backups_still_restore() {
             .unwrap();
         assert_eq!(stored.job, "arkham-asylum");
         assert_eq!(stored.checksum, recipe.checksum);
-        verify_archive(&Location::Local(new_folder.clone()), &name).unwrap();
+        verify_archive(&Location::Local(new_folder.clone()).into(), &name).unwrap();
     }
 
     let history = setup.state.history().unwrap();
@@ -194,7 +194,7 @@ fn a_rename_moves_the_store_and_its_backups_still_restore() {
     assert!(
         setup
             .state
-            .last_verified(&job.destinations[0])
+            .last_verified(&job.destinations[0].location)
             .unwrap()
             .is_some()
     );

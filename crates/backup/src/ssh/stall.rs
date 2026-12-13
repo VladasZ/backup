@@ -24,6 +24,7 @@ pub struct Stall {
     last_progress_ms: AtomicU64,
     fired: AtomicBool,
     disarmed: AtomicBool,
+    paused: AtomicBool,
 }
 
 impl Stall {
@@ -40,12 +41,24 @@ impl Stall {
             last_progress_ms: AtomicU64::new(0),
             fired: AtomicBool::new(false),
             disarmed: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
         }
     }
 
     pub fn bump(&self) {
         self.last_progress_ms
             .store(as_millis(self.started.elapsed()), Ordering::SeqCst);
+    }
+
+    /// Stops the clock while a long-lived session waits for its next request,
+    /// since an idle session is not a stalled one.
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+    }
+
+    pub fn resume(&self) {
+        self.bump();
+        self.paused.store(false, Ordering::SeqCst);
     }
 
     pub fn disarm(&self) {
@@ -81,7 +94,7 @@ fn watch(stall: Arc<Stall>, child: Arc<Mutex<Child>>) {
             if stall.disarmed.load(Ordering::SeqCst) {
                 return;
             }
-            if !stall.stalled_at(stall.started.elapsed()) {
+            if stall.paused.load(Ordering::SeqCst) || !stall.stalled_at(stall.started.elapsed()) {
                 continue;
             }
             stall.fired.store(true, Ordering::SeqCst);

@@ -76,7 +76,7 @@ impl State {
             for destination in &job.destinations {
                 let status = results
                     .iter()
-                    .find(|result| result.destination == *destination)
+                    .find(|result| result.destination == destination.location)
                     .map_or(DeliveryStatus::Pending, |result| result.status.clone());
                 let delivery = match status {
                     DeliveryStatus::Delivered => DeliveryRecord {

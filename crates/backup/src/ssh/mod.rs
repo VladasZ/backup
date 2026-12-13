@@ -1,4 +1,5 @@
 mod deploy;
+mod folder;
 mod session;
 mod sink;
 mod stall;
@@ -27,6 +28,7 @@ use crate::store::rename::RenameReport;
 use crate::stream::ChunkSource;
 use crate::transfer::Fanout;
 
+pub use folder::RemoteFolder;
 use session::{Session, SshStream, read_response, simple_request};
 pub use sink::{SshRepair, SshSink};
 

@@ -11,7 +11,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::archive::{create_private, ensure_not_symlink, parse_archive_name, restore_stream};
-use crate::config::{BackupJob, Config};
+use crate::config::{BackupJob, Config, Destination};
 use crate::destination::{self, verify_archive};
 use crate::location::{Location, SshLocation};
 use crate::output::{Event, emit};
@@ -23,7 +23,7 @@ use crate::stream::{RecipeStream, SourceRef};
 
 #[derive(Clone, Debug)]
 struct LocatedArchive {
-    destination: Location,
+    destination: Destination,
     archive: RecipeInfo,
 }
 
@@ -40,12 +40,16 @@ pub fn validate(config: &Config) -> Result<()> {
             }
         }
         for destination in &job.destinations {
-            match destination {
+            match &destination.location {
                 Location::Local(path) => validate_local_destination(path)?,
                 Location::Ssh(remote) => {
                     validate_remote_once(remote, &mut agents)?;
                     validate_destination(remote)?;
                 }
+            }
+            if destination.key.is_some() {
+                destination::target(destination)
+                    .with_context(|| format!("check the key of destination {destination}"))?;
             }
         }
     }
@@ -102,7 +106,7 @@ pub fn list(config: &Config, job_name: Option<&str>) -> Result<Vec<ArchiveEntry>
 }
 
 /// The recipe and the destinations to read it from, local ones first.
-fn open_archive(job: &BackupJob, archive_name: &str) -> Result<(Recipe, Vec<Location>)> {
+fn open_archive(job: &BackupJob, archive_name: &str) -> Result<(Recipe, Vec<Destination>)> {
     let candidates = select_archives(job, archive_name)?;
     let mut failures = Vec::new();
     for located in &candidates {
@@ -246,7 +250,7 @@ pub fn verify(
         for destination in &job.destinations {
             let others = peers
                 .iter()
-                .find(|(location, _)| location == destination)
+                .find(|(peer, _)| peer.location == destination.location)
                 .map(|(_, others)| others.clone())
                 .unwrap_or_default();
             let outcome = match verify_destination(destination, &others) {
@@ -446,7 +450,7 @@ fn select_archives(job: &BackupJob, name: &str) -> Result<Vec<LocatedArchive>> {
     if selected.is_empty() {
         bail!("archive {name:?} was not found for job {:?}", job.name);
     }
-    selected.sort_by_key(|located| !located.destination.is_local());
+    selected.sort_by_key(|located| !located.destination.location.is_local());
     Ok(selected)
 }
 
@@ -475,6 +479,7 @@ mod tests {
     use crate::location::Location;
     use crate::paths::AppPaths;
     use crate::runner::Runner;
+    use crate::store::folder::LocalFolder;
     use crate::store::index::pack_files;
 
     fn setup(root: &Path) -> (Config, AppPaths) {
@@ -499,8 +504,8 @@ mod tests {
             name: "documents".to_owned(),
             source: Location::Local(source),
             destinations: vec![
-                Location::Local(root.join("first")),
-                Location::Local(root.join("second")),
+                Location::Local(root.join("first")).into(),
+                Location::Local(root.join("second")).into(),
             ],
             cron: "0 2 * * *".to_owned(),
             retention: None,
@@ -511,7 +516,7 @@ mod tests {
     }
 
     fn wreck_packs(root: &Path) {
-        for (_, path) in pack_files(root).unwrap() {
+        for (_, path) in pack_files(&LocalFolder, root).unwrap() {
             let mut bytes = fs::read(&path).unwrap();
             let step = bytes.len() / 8;
             for index in 1..8 {

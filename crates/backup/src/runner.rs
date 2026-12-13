@@ -91,7 +91,7 @@ impl Runner {
                 Err(error) => {
                     error!(job = job.name, %destination, error = %format!("{error:#}"), "destination failed to open");
                     results.push(DeliveryResult {
-                        destination: destination.clone(),
+                        destination: destination.location.clone(),
                         status: DeliveryStatus::Failed(format!("{error:#}")),
                     });
                 }
@@ -362,7 +362,7 @@ mod tests {
         BackupJob {
             name: "documents".to_owned(),
             source: Location::Local(source.to_path_buf()),
-            destinations,
+            destinations: destinations.into_iter().map(Into::into).collect(),
             cron: "0 2 * * *".to_owned(),
             retention: None,
             pre: None,
@@ -396,7 +396,7 @@ mod tests {
         let report = runner.run_named("documents").unwrap();
         assert_eq!((report.delivered, report.failed), (1, 1));
         assert_eq!(
-            list(&Location::Local(good), Some("documents"))
+            list(&Location::Local(good).into(), Some("documents"))
                 .unwrap()
                 .len(),
             1
@@ -412,7 +412,7 @@ mod tests {
         runner.process_delivery(&due[0]).unwrap();
         runner.complete_ready_runs().unwrap();
 
-        let copied = list(&Location::Local(bad), Some("documents")).unwrap();
+        let copied = list(&Location::Local(bad).into(), Some("documents")).unwrap();
         assert_eq!(copied.len(), 1);
         assert_eq!(copied[0].name, report.archive);
         assert!(runner.state.status().unwrap().is_empty());

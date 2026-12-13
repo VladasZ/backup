@@ -6,7 +6,6 @@ use tracing::{info, warn};
 
 use super::digest::Digest;
 use super::gc::retire_packs;
-use super::index::{pack_path, read_pack};
 use super::pack::extract;
 use super::recipe::Recipe;
 use super::{Store, StoreWriter};
@@ -33,12 +32,11 @@ impl StoreCheck {
 }
 
 pub fn check_store(store: &mut Store) -> Result<StoreCheck> {
-    let root = store.root().to_path_buf();
     let packs = store.index()?.packs();
     let mut good = HashSet::new();
     let mut damaged = BTreeSet::new();
     for pack in &packs {
-        let payload = match read_pack(&pack_path(&root, &pack.id), pack.id) {
+        let payload = match store.read_pack(pack.id) {
             Ok(payload) => payload,
             Err(error) => {
                 warn!(pack = %pack.id, error = %format!("{error:#}"), "pack is damaged beyond its parity");
@@ -102,7 +100,6 @@ pub fn finish_repair(mut store: Store, damaged: &[Digest], recipes: &[Recipe]) -
         store.write_recipe(recipe)?;
         info!(recipe = recipe.name, destination = %store.root().display(), "restored a damaged recipe");
     }
-    let root = store.root().to_path_buf();
     let damaged_set: HashSet<Digest> = damaged.iter().copied().collect();
     let mut writer = store.into_writer();
     let mut retired = Vec::new();
@@ -110,7 +107,7 @@ pub fn finish_repair(mut store: Store, damaged: &[Digest], recipes: &[Recipe]) -
         let Some(entries) = writer.store.index()?.entries(pack).map(<[_]>::to_vec) else {
             continue;
         };
-        let payload = read_pack(&pack_path(&root, pack), *pack).ok();
+        let payload = writer.store.read_pack(*pack).ok();
         let mut safe = true;
         for entry in &entries {
             let elsewhere = writer

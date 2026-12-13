@@ -8,7 +8,7 @@ use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
 use tracing::{info, warn};
 
-use crate::config::{BackupJob, Config};
+use crate::config::{BackupJob, Config, Destination};
 use crate::destination::{self, Repair, open_source};
 use crate::location::Location;
 use crate::store::check::StoreCheck;
@@ -19,7 +19,8 @@ use crate::transfer::open_sink;
 
 /// Copies one backup into `target` from any other destination of the job.
 pub fn copy_archive(job: &BackupJob, name: &str, target: &Location) -> Result<()> {
-    let others: Vec<Location> = job
+    let target = job.destination(target)?;
+    let others: Vec<Destination> = job
         .destinations
         .iter()
         .filter(|destination| *destination != target)
@@ -44,7 +45,7 @@ pub fn copy_archive(job: &BackupJob, name: &str, target: &Location) -> Result<()
 
 /// The recipe from the first destination that can read it, and the
 /// destinations to read chunks from, that one first.
-fn find_recipe(destinations: &[Location], name: &str) -> Result<(Recipe, Vec<Location>)> {
+fn find_recipe(destinations: &[Destination], name: &str) -> Result<(Recipe, Vec<Destination>)> {
     let mut failures = Vec::new();
     for (index, destination) in destinations.iter().enumerate() {
         match destination::read_recipe(destination, name) {
@@ -81,7 +82,7 @@ fn unique_missing(recipe: &Recipe, known: &HashSet<Digest>) -> Vec<Digest> {
 /// Sources for every destination that opens, the first one set up to
 /// stream `order`.
 pub fn open_sources(
-    destinations: &[Location],
+    destinations: &[Destination],
     order: &[Digest],
 ) -> Result<Vec<Box<dyn ChunkSource>>> {
     let mut sources = Vec::new();
@@ -112,7 +113,7 @@ pub struct VerifyOutcome {
 /// Reads everything in a destination. Damage its own parity cannot fix is
 /// repaired from `peers`, the other destinations of the jobs that use it,
 /// and the destination is read again to confirm the repair.
-pub fn verify_destination(target: &Location, peers: &[Location]) -> Result<VerifyOutcome> {
+pub fn verify_destination(target: &Destination, peers: &[Destination]) -> Result<VerifyOutcome> {
     let check = destination::check(target)?;
     if check.is_clean() {
         return Ok(VerifyOutcome {
@@ -167,7 +168,7 @@ pub fn verify_destination(target: &Location, peers: &[Location]) -> Result<Verif
     })
 }
 
-fn repair_chunks(target: &Location, peers: &[Location], check: &StoreCheck) -> Result<()> {
+fn repair_chunks(target: &Destination, peers: &[Destination], check: &StoreCheck) -> Result<()> {
     let mut repair = Repair::open(target, &check.damaged_packs, &[])?;
     let mut sources = open_sources(peers, &check.bad_chunks)?;
     let mut sources: Vec<SourceRef<'_>> =
@@ -192,11 +193,14 @@ fn repair_chunks(target: &Location, peers: &[Location], check: &StoreCheck) -> R
 
 /// Every destination in the configuration, each with the other destinations
 /// of every job that uses it.
-pub fn destinations_with_peers(config: &Config) -> Vec<(Location, Vec<Location>)> {
-    let mut found: Vec<(Location, Vec<Location>)> = Vec::new();
+pub fn destinations_with_peers(config: &Config) -> Vec<(Destination, Vec<Destination>)> {
+    let mut found: Vec<(Destination, Vec<Destination>)> = Vec::new();
     for job in &config.jobs {
         for destination in &job.destinations {
-            let index = match found.iter().position(|(known, _)| known == destination) {
+            let index = match found
+                .iter()
+                .position(|(known, _)| known.location == destination.location)
+            {
                 Some(index) => index,
                 None => {
                     found.push((destination.clone(), Vec::new()));
@@ -204,7 +208,11 @@ pub fn destinations_with_peers(config: &Config) -> Vec<(Location, Vec<Location>)
                 }
             };
             for peer in &job.destinations {
-                if peer != destination && !found[index].1.contains(peer) {
+                let known = found[index]
+                    .1
+                    .iter()
+                    .any(|other| other.location == peer.location);
+                if peer.location != destination.location && !known {
                     found[index].1.push(peer.clone());
                 }
             }

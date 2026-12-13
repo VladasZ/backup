@@ -1,12 +1,12 @@
 use std::collections::HashSet;
 use std::fmt::{Display, Formatter, Result as FmtResult};
-use std::path::Path;
 
 use anyhow::{Result, anyhow, bail};
 use tracing::{info, warn};
 
 use crate::archive::ChunkEvent;
-use crate::config::BackupJob;
+use crate::config::{BackupJob, Destination};
+use crate::destination::{Target, target};
 use crate::location::Location;
 use crate::output::{Event, emit};
 use crate::ssh::SshSink;
@@ -26,10 +26,10 @@ pub trait ChunkSink {
     fn abort(self: Box<Self>) -> Option<String>;
 }
 
-pub fn open_sink(destination: &Location, job: &BackupJob) -> Result<Box<dyn ChunkSink>> {
-    match destination {
-        Location::Local(path) => LocalSink::open(path, job),
-        Location::Ssh(remote) => SshSink::open(remote, job),
+pub fn open_sink(destination: &Destination, job: &BackupJob) -> Result<Box<dyn ChunkSink>> {
+    match target(destination)? {
+        Target::Here(store) => StoreSink::open(store, &destination.location, job),
+        Target::Agent(remote) => SshSink::open(remote, job),
     }
 }
 
@@ -152,19 +152,24 @@ pub fn describe(outcomes: &[SinkOutcome]) -> String {
         .join("; ")
 }
 
-pub struct LocalSink {
+/// A destination whose store runs here: a local folder, or an encrypted store
+/// on a remote folder.
+pub struct StoreSink {
     location: Location,
     writer: StoreWriter,
     known: HashSet<Digest>,
     job: BackupJob,
 }
 
-impl LocalSink {
-    pub fn open(path: &Path, job: &BackupJob) -> Result<Box<dyn ChunkSink>> {
-        let mut store = Store::open(path)?;
+impl StoreSink {
+    pub fn open(
+        mut store: Store,
+        location: &Location,
+        job: &BackupJob,
+    ) -> Result<Box<dyn ChunkSink>> {
         let known = store.chunk_ids()?;
         Ok(Box::new(Self {
-            location: Location::Local(path.to_path_buf()),
+            location: location.clone(),
             writer: store.into_writer(),
             known,
             job: job.clone(),
@@ -172,7 +177,7 @@ impl LocalSink {
     }
 }
 
-impl ChunkSink for LocalSink {
+impl ChunkSink for StoreSink {
     fn location(&self) -> &Location {
         &self.location
     }

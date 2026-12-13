@@ -90,7 +90,7 @@ pub fn check(
             }
         }
         for destination in &job.destinations {
-            if let Some(last) = state.last_verified(destination)?
+            if let Some(last) = state.last_verified(&destination.location)?
                 && now - last > Duration::days(VERIFY_OVERDUE_DAYS)
             {
                 problems.push(format!(
@@ -190,7 +190,7 @@ mod tests {
             jobs: vec![BackupJob {
                 name: "documents".to_owned(),
                 source: Location::Local(PathBuf::from("/source")),
-                destinations: vec![Location::Local(PathBuf::from("/destination"))],
+                destinations: vec![Location::Local(PathBuf::from("/destination")).into()],
                 cron: "0 2 * * *".to_owned(),
                 retention: None,
                 pre: None,
@@ -301,7 +301,7 @@ mod tests {
             .unwrap();
         let mut remote_config = config();
         let remote: Location = "ssh://tc4/home/vladas/backups".parse().unwrap();
-        remote_config.jobs[0].destinations = vec![remote.clone()];
+        remote_config.jobs[0].destinations = vec![remote.clone().into()];
         let job = remote_config.jobs[0].clone();
         let archive = |hours: i64| Artifact {
             name: format!("documents-{hours}.tar"),
@@ -367,7 +367,7 @@ mod tests {
                 Utc.with_ymd_and_hms(2026, 8, 28, 2, 0, 0).unwrap(),
             )
             .unwrap();
-        let destination = config().jobs[0].destinations[0].clone();
+        let destination = config().jobs[0].destinations[0].location.clone();
 
         state
             .set_last_verified(&destination, now - Duration::days(7))

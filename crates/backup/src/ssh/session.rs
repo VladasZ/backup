@@ -221,6 +221,15 @@ pub struct ProgressReader<'stream> {
     stall: &'stream Arc<Stall>,
 }
 
+impl<'stream> ProgressReader<'stream> {
+    pub(super) fn new(
+        inner: &'stream mut BufReader<ChildStdout>,
+        stall: &'stream Arc<Stall>,
+    ) -> Self {
+        Self { inner, stall }
+    }
+}
+
 impl Read for ProgressReader<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let read = self.inner.read(buffer)?;
@@ -244,7 +253,7 @@ impl BufRead for ProgressReader<'_> {
     }
 }
 
-fn join<T>(handle: JoinHandle<T>) -> Result<T> {
+pub(super) fn join<T>(handle: JoinHandle<T>) -> Result<T> {
     handle
         .join()
         .map_err(|_| anyhow!("SSH reader thread panicked"))
@@ -279,13 +288,13 @@ pub(super) fn ssh_base(remote: &SshLocation) -> Command {
     command
 }
 
-fn ssh_command(remote: &SshLocation) -> Result<Command> {
+pub(super) fn ssh_command(remote: &SshLocation) -> Result<Command> {
     let mut command = ssh_base(remote);
     command.args(agent_argv(remote)?);
     Ok(command)
 }
 
-fn write_request(writer: &mut dyn Write, request: &AgentRequest) -> Result<()> {
+pub(super) fn write_request(writer: &mut dyn Write, request: &AgentRequest) -> Result<()> {
     to_writer(&mut *writer, request)?;
     writeln!(writer)?;
     writer.flush()?;
@@ -330,7 +339,7 @@ pub fn read_response<T: DeserializeOwned>(reader: &mut dyn BufRead) -> Result<T>
     }
 }
 
-fn drain_stderr(child: &mut Child) -> Result<JoinHandle<Result<String>>> {
+pub(super) fn drain_stderr(child: &mut Child) -> Result<JoinHandle<Result<String>>> {
     let mut stderr = child.stderr.take().context("SSH stderr is unavailable")?;
     Ok(thread::spawn(move || {
         let mut message = String::new();

@@ -80,6 +80,31 @@ pub enum Command {
     Health,
     Install,
     Uninstall,
+    /// Makes key files and sets passphrases for encrypted destinations.
+    Key {
+        #[command(subcommand)]
+        action: KeyCommand,
+    },
     #[command(hide = true)]
     Agent,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum KeyCommand {
+    /// Writes a new key file that only its owner can read.
+    New { path: PathBuf },
+    /// Sets the passphrase that opens an encrypted destination without its key file.
+    Passphrase {
+        job: String,
+
+        #[arg(long)]
+        destination: Option<Location>,
+    },
+    /// Writes a new key file for an encrypted destination, opened by its passphrase.
+    Recover {
+        job: String,
+
+        #[arg(long)]
+        destination: Option<Location>,
+    },
 }

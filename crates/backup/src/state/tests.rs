@@ -17,7 +17,7 @@ fn tracks_each_destination_and_completes_only_after_all_deliveries() {
     let job = BackupJob {
         name: "documents".to_owned(),
         source: Location::Local(PathBuf::from("/source")),
-        destinations: vec![first.clone(), second.clone()],
+        destinations: vec![first.clone().into(), second.clone().into()],
         cron: "0 2 * * *".to_owned(),
         retention: None,
         pre: None,
@@ -68,7 +68,7 @@ fn registered_results_skip_delivered_destinations_and_retry_failed_ones() {
     let job = BackupJob {
         name: "documents".to_owned(),
         source: Location::Local(PathBuf::from("/source")),
-        destinations: vec![first.clone(), second.clone()],
+        destinations: vec![first.clone().into(), second.clone().into()],
         cron: "0 2 * * *".to_owned(),
         retention: None,
         pre: None,
@@ -110,7 +110,7 @@ fn completed_runs_show_in_history_until_purged() {
     let job = BackupJob {
         name: "documents".to_owned(),
         source: Location::Local(PathBuf::from("/source")),
-        destinations: vec![destination.clone()],
+        destinations: vec![destination.clone().into()],
         cron: "0 2 * * *".to_owned(),
         retention: None,
         pre: None,

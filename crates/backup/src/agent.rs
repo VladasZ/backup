@@ -1,6 +1,6 @@
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write, stdin, stdout};
-use std::path::{Path, PathBuf};
+use std::io::{BufRead, BufReader, Read, Write, stdin, stdout};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -17,14 +17,16 @@ use crate::destination::verify_local;
 use crate::paths::AppPaths;
 use crate::pre;
 use crate::protocol::{
-    AgentRequest, ChunkCount, FrameReader, PROTOCOL_VERSION, PingResponse, RESPONSE_PREFIX, Record,
-    ResponseEnvelope, StreamHeader, StreamTrailer, encode_data, encode_missing, encode_reference,
-    read_ids, read_record, write_end_frame, write_frame, write_ids,
+    AgentRequest, ChunkCount, FileRequest, FrameReader, PROTOCOL_VERSION, PingResponse,
+    RESPONSE_PREFIX, Record, ResponseEnvelope, StreamHeader, StreamTrailer, encode_data,
+    encode_missing, encode_reference, read_ids, read_record, write_end_frame, write_frame,
+    write_ids,
 };
 use crate::store::Store;
 use crate::store::check::{check_store, finish_repair, put_repaired};
 use crate::store::digest::Digest;
 use crate::store::files::folder_size;
+use crate::store::folder::{Folder, LocalFolder};
 use crate::store::gc::apply_retention;
 use crate::store::import::{import_group, legacy_names};
 use crate::store::recipe::Recipe;
@@ -119,9 +121,94 @@ fn handle(request: AgentRequest, reader: &mut dyn BufRead) -> Result<()> {
             write_success(&import_group(&[destination], &name)?)
         }
         AgentRequest::Usage { destination } => write_success(&folder_size(&destination)?),
-        AgentRequest::RenameJob { from, to, old, new } => {
-            write_success(&rename_job(&from, &to, &old, &new)?)
+        AgentRequest::RenameJob { from, to, old, new } => write_success(&rename_job(
+            &LocalFolder,
+            Store::open,
+            &from,
+            &to,
+            &old,
+            &new,
+        )?),
+        AgentRequest::Files => serve_files(reader),
+    }
+}
+
+// A failed file operation answers with an error and the session goes on. Only
+// a broken request stream ends it, since the two ends are then out of step.
+fn serve_files(reader: &mut dyn BufRead) -> Result<()> {
+    write_success(&Value::Null)?;
+    let folder = LocalFolder;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).context("read a file request")? == 0 {
+            return Ok(());
         }
+        let request: FileRequest = from_str(&line).context("parse a file request")?;
+        match request {
+            FileRequest::Write { path } => {
+                let mut bytes = Vec::new();
+                FrameReader::new(reader)
+                    .read_to_end(&mut bytes)
+                    .context("read the file to write")?;
+                answer(checked(&path).and_then(|()| folder.write_atomic(&path, &bytes)))?;
+            }
+            FileRequest::Read { path } => match checked(&path).and_then(|()| folder.read(&path)) {
+                Ok(bytes) => {
+                    write_success(&Value::Null)?;
+                    let mut output = stdout().lock();
+                    write_frame(&mut output, &bytes)?;
+                    write_end_frame(&mut output)?;
+                    output.flush()?;
+                }
+                Err(error) => write_error(&format!("{error:#}"))?,
+            },
+            FileRequest::Prepare { path } => {
+                answer(checked(&path).and_then(|()| folder.prepare(&path)))?;
+            }
+            FileRequest::List { directory, suffix } => {
+                answer(checked(&directory).and_then(|()| folder.list(&directory, &suffix)))?;
+            }
+            FileRequest::NestedFiles { directory, suffix } => {
+                answer(checked(&directory).and_then(|()| folder.nested_files(&directory, &suffix)))?
+            }
+            FileRequest::Exists { path } => {
+                answer(checked(&path).and_then(|()| folder.exists(&path)))?;
+            }
+            FileRequest::Modified { path } => {
+                answer(checked(&path).and_then(|()| folder.modified(&path)))?;
+            }
+            FileRequest::Remove { path } => {
+                answer(checked(&path).and_then(|()| folder.remove_if_present(&path)))?;
+            }
+            FileRequest::Sweep { directory } => {
+                answer(checked(&directory).and_then(|()| folder.sweep_stale_partials(&directory)))?
+            }
+            FileRequest::Size { path } => {
+                answer(checked(&path).and_then(|()| folder.size(&path)))?;
+            }
+            FileRequest::HoldsFiles { path } => {
+                answer(checked(&path).and_then(|()| folder.holds_files(&path)))?;
+            }
+            FileRequest::MoveFolder { from, to } => answer(
+                checked(&from)
+                    .and_then(|()| checked(&to))
+                    .and_then(|()| folder.move_folder(&from, &to)),
+            )?,
+        }
+    }
+}
+
+fn checked(path: &Path) -> Result<()> {
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        bail!("{} is not an absolute path without '..'", path.display());
+    }
+    Ok(())
+}
+
+fn answer<T: Serialize>(result: Result<T>) -> Result<()> {
+    match result {
+        Ok(data) => write_success(&data),
+        Err(error) => write_error(&format!("{error:#}")),
     }
 }
 

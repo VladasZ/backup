@@ -1,10 +1,12 @@
 //! A destination folder is a content-addressed store. Every backup is a recipe
 //! of chunks, and each chunk is kept once in a pack however many backups use
-//! it. Packs, index files and recipes are all sealed with parity.
+//! it. Packs, index files and recipes are all sealed with parity, and in an
+//! encrypted store each of them is encrypted before it is sealed.
 
 pub mod check;
 pub mod digest;
 pub mod files;
+pub mod folder;
 pub mod gc;
 pub mod import;
 pub mod index;
@@ -12,46 +14,56 @@ pub mod pack;
 pub mod recipe;
 pub mod rename;
 pub mod seal;
+pub mod storage;
 
+#[cfg(test)]
+mod encrypted_tests;
 #[cfg(test)]
 mod tests;
 
 use std::collections::HashSet;
-use std::fs;
 use std::mem::take;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use tracing::warn;
 
 use crate::archive::parse_archive_name;
+use crate::crypt::Kind;
+use crate::crypt::keyfile::KeyFile;
 use digest::Digest;
-use files::{list, read, remove_if_present, sweep_stale_partials, write_atomic};
+use folder::{Folder, LocalFolder};
 use index::{Index, IndexedPack, pack_path, read_pack, write_index};
 use pack::{PackBuilder, extract};
 use recipe::{Recipe, RecipeInfo};
-use seal::{seal, unseal};
+use storage::Storage;
 
 pub const RECIPES: &str = "recipes";
 const RECIPE_SUFFIX: &str = ".recipe";
 
 pub struct Store {
     root: PathBuf,
+    storage: Arc<Storage>,
     index: Option<Index>,
     cached: Option<(Digest, Vec<u8>)>,
 }
 
 impl Store {
+    /// A plain store in a local folder.
     pub fn open(root: &Path) -> Result<Self> {
-        fs::create_dir_all(root)
-            .with_context(|| format!("create destination {}", root.display()))?;
-        if !fs::metadata(root)?.is_dir() {
-            bail!("destination {} is not a directory", root.display());
-        }
-        sweep_stale_partials(root);
-        sweep_stale_partials(&root.join(RECIPES));
+        Self::open_in(Arc::new(LocalFolder), root, None)
+    }
+
+    /// The store at `root` in `folder`, encrypted when `key` is given.
+    pub fn open_in(folder: Arc<dyn Folder>, root: &Path, key: Option<&KeyFile>) -> Result<Self> {
+        folder.prepare(root)?;
+        folder.sweep_stale_partials(root)?;
+        folder.sweep_stale_partials(&root.join(RECIPES))?;
+        let storage = Storage::open(folder, root, key)?;
         Ok(Self {
             root: root.to_path_buf(),
+            storage: Arc::new(storage),
             index: None,
             cached: None,
         })
@@ -61,9 +73,18 @@ impl Store {
         &self.root
     }
 
+    pub fn shared_storage(&self) -> Arc<Storage> {
+        Arc::clone(&self.storage)
+    }
+
+    /// The payload of a pack, checked against its name.
+    pub fn read_pack(&self, id: Digest) -> Result<Vec<u8>> {
+        read_pack(&self.storage, &pack_path(&self.root, &id), id)
+    }
+
     pub fn index(&mut self) -> Result<&mut Index> {
         if self.index.is_none() {
-            self.index = Some(Index::load(&self.root)?);
+            self.index = Some(Index::load(&self.storage, &self.root)?);
         }
         self.index.as_mut().context("index was not loaded")
     }
@@ -105,7 +126,7 @@ impl Store {
     fn chunk_from(&mut self, pack: Digest, chunk: &Digest) -> Result<Vec<u8>> {
         if self.cached.as_ref().is_none_or(|(id, _)| *id != pack) {
             self.cached = None;
-            let payload = read_pack(&pack_path(&self.root, &pack), pack)?;
+            let payload = self.read_pack(pack)?;
             self.cached = Some((pack, payload));
         }
         let entry = self
@@ -132,14 +153,18 @@ impl Store {
             .join(format!("{name}{RECIPE_SUFFIX}"))
     }
 
-    pub fn has_recipe(&self, name: &str) -> bool {
-        self.recipe_path(name).exists()
+    pub fn has_recipe(&self, name: &str) -> Result<bool> {
+        self.storage.folder().exists(&self.recipe_path(name))
     }
 
     /// Names of every recipe in the folder, whatever job wrote it.
     pub fn recipe_names(&self) -> Result<Vec<String>> {
         let mut names = Vec::new();
-        for path in list(&self.root.join(RECIPES), RECIPE_SUFFIX)? {
+        for path in self
+            .storage
+            .folder()
+            .list(&self.root.join(RECIPES), RECIPE_SUFFIX)?
+        {
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -224,16 +249,11 @@ impl Store {
             bail!("{name:?} is not an archive name");
         }
         let path = self.recipe_path(name);
-        let unsealed =
-            unseal(&read(&path)?).with_context(|| format!("unseal {}", path.display()))?;
-        let recipe: Recipe = serde_json::from_slice(&unsealed.payload)
+        let payload = self.storage.read(&path, Kind::Recipe, name, None)?;
+        let recipe: Recipe = serde_json::from_slice(&payload)
             .with_context(|| format!("decode {}", path.display()))?;
         if recipe.name != name {
             bail!("{} holds the recipe of {}", path.display(), recipe.name);
-        }
-        if unsealed.repaired > 0 {
-            warn!(path = %path.display(), pieces = unsealed.repaired, "repaired a damaged recipe from its parity");
-            write_atomic(&path, &seal(&unsealed.payload)?)?;
         }
         Ok(recipe)
     }
@@ -247,14 +267,19 @@ impl Store {
             );
         }
         let payload = serde_json::to_vec(recipe).context("encode recipe")?;
-        write_atomic(&self.recipe_path(&recipe.name), &seal(&payload)?)
+        let sealed = self.storage.seal(Kind::Recipe, &recipe.name, &payload)?;
+        self.storage
+            .folder()
+            .write_atomic(&self.recipe_path(&recipe.name), &sealed.bytes)
     }
 
     pub fn remove_recipe(&self, name: &str) -> Result<()> {
         if parse_archive_name(name).is_none() {
             bail!("{name:?} is not an archive name");
         }
-        remove_if_present(&self.recipe_path(name))
+        self.storage
+            .folder()
+            .remove_if_present(&self.recipe_path(name))
     }
 
     /// Every recipe chunk is present, so writing the recipe cannot publish a
@@ -310,8 +335,11 @@ impl StoreWriter {
         if self.builder.is_empty() {
             return Ok(());
         }
-        let pack = take(&mut self.builder).seal()?;
-        write_atomic(&pack_path(self.store.root(), &pack.id), &pack.bytes)?;
+        let pack = take(&mut self.builder).seal(&self.store.storage)?;
+        self.store
+            .storage
+            .folder()
+            .write_atomic(&pack_path(self.store.root(), &pack.id), &pack.bytes)?;
         self.written.push(IndexedPack {
             id: pack.id,
             entries: pack.entries,
@@ -322,7 +350,7 @@ impl StoreWriter {
     pub fn finish(mut self) -> Result<Store> {
         self.flush()?;
         if !self.written.is_empty() {
-            let file = write_index(self.store.root(), &self.written)?;
+            let file = write_index(&self.store.storage, self.store.root(), &self.written)?;
             let index = self.store.index()?;
             index.add_file(file);
             for pack in self.written {

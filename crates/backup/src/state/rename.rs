@@ -60,8 +60,8 @@ fn rename_runs(
     for (key, mut record) in found {
         record.job.name = new.to_owned();
         for destination in &mut record.job.destinations {
-            if let Some((_, to)) = moves.iter().find(|(from, _)| from == destination) {
-                *destination = to.clone();
+            if let Some((_, to)) = moves.iter().find(|(from, _)| *from == destination.location) {
+                destination.location = to.clone();
             }
         }
         if let Some(name) = rename_archive(&record.archive_name, old, new) {

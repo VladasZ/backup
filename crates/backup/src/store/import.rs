@@ -106,7 +106,7 @@ fn import_from(source: &Path, roots: &[PathBuf], name: &str) -> Result<ImportRep
     };
     for writer in writers {
         let mut store = writer.finish()?;
-        if store.has_recipe(name) {
+        if store.has_recipe(name)? {
             // A crash after the recipe was written but before the original
             // was deleted. The recipe must still describe this archive.
             let existing = store.read_recipe(name)?;
@@ -127,7 +127,7 @@ fn import_from(source: &Path, roots: &[PathBuf], name: &str) -> Result<ImportRep
                 )
             })?;
         }
-        if !store.has_recipe(name) {
+        if !store.has_recipe(name)? {
             store.write_recipe(&recipe)?;
         }
         let original = store.root().join(name);

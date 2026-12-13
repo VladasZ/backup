@@ -29,6 +29,7 @@ exclusions. There is nothing else to choose.
 - Pre/post source catalogs that report files changed during the archive pass.
 - Symbolic links, hard links, metadata, ownership, and extended attributes.
 - Sockets, FIFOs, device files, and unreadable entries are skipped with a warning.
+- Optional encryption per destination, for a copy on a host you do not trust.
 - Thirty days of completed run history.
 - A health command for monitoring and a JSON mode for GUI integrations.
 - Gitignore-style exclusions configured per job.
@@ -41,7 +42,7 @@ exclusions. There is nothing else to choose.
 ## Version 1 scope
 
 Version 1 supports macOS and Linux. It does not support Windows, S3,
-encryption, filesystem snapshots, special files, or nested mounts.
+filesystem snapshots, special files, or nested mounts.
 
 Every backup restores on its own. Backups share stored chunks, but no backup
 is stored as a difference against an older one.
@@ -161,7 +162,9 @@ Each `[[backup]]` record contains:
 
 - `name`: a unique name using letters, numbers, `.`, `_`, or `-`.
 - `source`: one local path or SSH URI.
-- `destinations`: one or more local paths or SSH URIs.
+- `destinations`: one or more local paths or SSH URIs. An encrypted
+  destination is a table with its `path` and its `key` file, see
+  [Encrypted destinations](#encrypted-destinations).
 - `cron`: a five-field cron expression evaluated in UTC.
 - `retention`: optional count or age retention.
 - `pre`: optional shell command run before the archive.
@@ -320,6 +323,55 @@ exclude = [
 
 Only patterns in the configuration are used. Source-tree `.gitignore` files
 are not loaded automatically.
+
+### Encrypted destinations
+
+A destination on a host you do not trust can be encrypted. Only that
+destination is encrypted, the others of the job stay plain:
+
+```toml
+destinations = [
+  "/mnt/backup/documents",
+  { path = "ssh://offsite/srv/backups/documents", key = "/home/alice/.config/backup/keys/offsite.key" },
+]
+```
+
+The key file holds 32 random bytes as 64 hex digits. Make it once with
+`backup key new`. It must be readable only by its owner, or the tool refuses
+it. Several encrypted destinations may use one key file.
+
+Each encrypted store has its own random master key. The store keeps it in a
+keyring, locked by the key file and, once you set one, by a passphrase. Either
+one alone opens the store. The keyring is the only way into the store, so it
+is kept twice in the store root, as `keyring` and `keyring.copy`, each sealed
+with parity, and a damaged copy is rewritten from the other when it is read.
+
+Set a passphrase with `backup key passphrase` and keep it somewhere outside the
+machine that holds the key file, for example in a password manager. When the
+key file is lost, `backup key recover` makes a new one from the passphrase at
+the path the configuration names, and the old key file stops opening the
+store. A store whose key file and passphrase are both lost cannot be read by
+anyone.
+
+Every pack, index file and recipe is encrypted as a whole with
+XChaCha20-Poly1305 under a fresh random nonce, then sealed with parity. Its
+kind and name are bound to it, so the host cannot change a file, or swap one
+file for another, without the next read failing. A passphrase is stretched
+with Argon2id, 64 MiB and 3 passes. Keys are wiped from memory after use.
+
+For an encrypted SSH destination the controller runs the store itself, and the
+agent on the remote host only reads, writes, lists and removes files. The
+remote host never receives a key or a plain byte. It can still see:
+
+- the folder names and the names of the backup files, which hold the job name
+  and the time of each backup
+- how many packs there are and their sizes, so roughly how much data each
+  backup added
+- when files are written
+
+A store is plain or encrypted from its first backup on. The tool refuses to
+open an encrypted store without its key, or a plain store with a key. An
+encrypted destination therefore needs a new, empty folder.
 
 ## Command reference
 
@@ -497,6 +549,9 @@ Because it repairs, verify waits for any running backup. With `--archive`, the
 named backup is also rebuilt from each destination alone and read as a TAR.
 `--archive latest` resolves the newest backup per job.
 
+An encrypted `ssh://` destination is verified by the controller, so its whole
+store crosses the network on every verify.
+
 The daemon runs the same verify on every destination once a week, between
 scheduled backups. Before it verifies an `ssh://` destination it checks that
 the machine answers. One that does not answer is neither a problem nor counted
@@ -557,6 +612,25 @@ the new job: the daemon backs up a job it has no schedule for at once, into
 an empty store. Rename refuses while a delivery of the job still waits, while
 a destination holds old archives of the job to import, and when the folder
 under the new name already holds files, it never merges 2 stores.
+
+### Keys of encrypted destinations
+
+```sh
+backup key new /home/alice/.config/backup/keys/offsite.key
+backup key passphrase documents
+backup key recover documents
+```
+
+`key new` writes a new key file and never replaces an existing one.
+`key passphrase` sets the passphrase of the job's encrypted destination,
+asking twice with the typing hidden. It needs at least 12 characters. A store
+that has no backup yet gets its keyring at once. `key recover` asks for the
+passphrase and writes a new key file at the path the configuration names for
+the destination, which must not exist yet. Both take `--destination URI` when
+a job has more than one encrypted destination.
+
+Without a terminal, the passphrase is the first line of standard input, so a
+script can give it.
 
 ### Run the daemon in the foreground
 

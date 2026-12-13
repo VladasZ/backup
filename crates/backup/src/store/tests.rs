@@ -12,6 +12,7 @@ use tempfile::tempdir;
 use super::Store;
 use super::check::{check_store, finish_repair, put_repaired};
 use super::digest::Digest;
+use super::folder::LocalFolder;
 use super::gc::{apply_retention, collect_garbage};
 use super::import::{import_group, legacy_names};
 use super::index::{INDEX, pack_files};
@@ -21,11 +22,11 @@ use crate::config::{BackupJob, RetentionConfig};
 use crate::location::Location;
 use crate::stream::{RecipeStream, SourceRef};
 
-fn job(name: &str, retention: Option<usize>) -> BackupJob {
+pub(super) fn job(name: &str, retention: Option<usize>) -> BackupJob {
     BackupJob {
         name: name.to_owned(),
         source: Location::Local(PathBuf::from("/unused")),
-        destinations: vec![Location::Local(PathBuf::from("/unused"))],
+        destinations: vec![Location::Local(PathBuf::from("/unused")).into()],
         cron: "0 0 * * *".to_owned(),
         retention: retention.map(|count| RetentionConfig {
             count: Some(count),
@@ -36,7 +37,7 @@ fn job(name: &str, retention: Option<usize>) -> BackupJob {
     }
 }
 
-fn noise(length: usize, seed: u64) -> Vec<u8> {
+pub(super) fn noise(length: usize, seed: u64) -> Vec<u8> {
     let mut state = seed | 1;
     (0..length)
         .map(|_| {
@@ -49,7 +50,7 @@ fn noise(length: usize, seed: u64) -> Vec<u8> {
 }
 
 /// Backs up `source` into `store` the way a run does, and returns the recipe.
-fn backup(store: Store, source: &Path, job: &str) -> (Store, Recipe) {
+pub(super) fn backup(store: Store, source: &Path, job: &str) -> (Store, Recipe) {
     let scanner = SourceScanner::new(source, &[]).unwrap();
     let mut writer = store.into_writer();
     let mut known: HashSet<_> = HashSet::new();
@@ -77,23 +78,23 @@ fn backup(store: Store, source: &Path, job: &str) -> (Store, Recipe) {
     (store, recipe)
 }
 
-fn restore(store: &mut Store, recipe: &Recipe, target: &Path) {
+pub(super) fn restore(store: &mut Store, recipe: &Recipe, target: &Path) {
     let mut sources: [SourceRef<'_>; 1] = [store];
     let mut stream = RecipeStream::new(&mut sources, recipe);
     restore_stream(&mut stream as &mut dyn Read, target).unwrap();
 }
 
 fn stored_bytes(root: &Path) -> u64 {
-    pack_files(root)
+    pack_files(&LocalFolder, root)
         .unwrap()
         .iter()
         .map(|(_, path)| fs::metadata(path).unwrap().len())
         .sum()
 }
 
-fn age_packs(root: &Path) {
+pub(super) fn age_packs(root: &Path) {
     let old = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
-    for (_, path) in pack_files(root).unwrap() {
+    for (_, path) in pack_files(&LocalFolder, root).unwrap() {
         File::options()
             .write(true)
             .open(&path)
@@ -103,7 +104,7 @@ fn age_packs(root: &Path) {
     }
 }
 
-fn source_with(root: &Path, files: &[(&str, Vec<u8>)]) -> PathBuf {
+pub(super) fn source_with(root: &Path, files: &[(&str, Vec<u8>)]) -> PathBuf {
     let source = root.join("source");
     fs::create_dir_all(&source).unwrap();
     for (name, bytes) in files {
@@ -215,7 +216,7 @@ fn cleanup_leaves_young_unreferenced_packs_alone() {
 
     let store = collect_garbage(store).unwrap();
     assert_eq!(
-        pack_files(&root).unwrap().len(),
+        pack_files(&LocalFolder, &root).unwrap().len(),
         1,
         "a young pack was removed"
     );
@@ -223,7 +224,7 @@ fn cleanup_leaves_young_unreferenced_packs_alone() {
     age_packs(&root);
     collect_garbage(store).unwrap();
     assert!(
-        pack_files(&root).unwrap().is_empty(),
+        pack_files(&LocalFolder, &root).unwrap().is_empty(),
         "an old unused pack survived"
     );
 }
@@ -235,7 +236,7 @@ fn parity_heals_a_damaged_pack_without_another_copy() {
     let root = temporary.path().join("dest");
     let (store, recipe) = backup(Store::open(&root).unwrap(), &source, "docs");
     drop(store);
-    let (_, pack) = pack_files(&root).unwrap().remove(0);
+    let (_, pack) = pack_files(&LocalFolder, &root).unwrap().remove(0);
     let mut bytes = fs::read(&pack).unwrap();
     bytes[5000] ^= 0xff;
     fs::write(&pack, &bytes).unwrap();
@@ -263,7 +264,7 @@ fn damage_beyond_parity_is_repaired_from_a_good_copy() {
     drop(store);
     let (mut good, _) = backup(Store::open(&good_root).unwrap(), &source, "docs");
 
-    let (_, pack) = pack_files(&root).unwrap().remove(0);
+    let (_, pack) = pack_files(&LocalFolder, &root).unwrap().remove(0);
     let mut bytes = fs::read(&pack).unwrap();
     for offset in [3000, 400_000, 900_000, 1_500_000] {
         bytes[offset] ^= 0xff;
@@ -320,7 +321,7 @@ fn a_run_that_dies_before_its_recipe_publishes_nothing() {
     assert!(store.list_recipes(None).unwrap().is_empty());
     age_packs(&root);
     collect_garbage(store).unwrap();
-    assert!(pack_files(&root).unwrap().is_empty());
+    assert!(pack_files(&LocalFolder, &root).unwrap().is_empty());
 }
 
 fn legacy_archive(root: &Path, source: &Path, job: &str, corrupt: bool) -> String {
@@ -382,7 +383,7 @@ fn an_old_archive_that_fails_its_checksum_is_kept() {
         root.join(&name).exists(),
         "a failed import deleted the original"
     );
-    assert!(!Store::open(&root).unwrap().has_recipe(&name));
+    assert!(!Store::open(&root).unwrap().has_recipe(&name).unwrap());
 }
 
 #[test]

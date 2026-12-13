@@ -7,10 +7,11 @@ use serde::Serialize;
 use tracing::error;
 
 use crate::agent;
-use crate::cli::{Cli, Command};
+use crate::cli::{Cli, Command, KeyCommand};
 use crate::config::Config;
 use crate::daemon;
 use crate::health::{self, HealthReport};
+use crate::keys;
 use crate::lock::AppLock;
 use crate::logging;
 use crate::logs;
@@ -283,6 +284,41 @@ fn execute(cli: Cli) -> Result<ExitCode> {
         }
         Command::Uninstall => {
             service::uninstall()?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Key { action } => {
+            let report = match &action {
+                KeyCommand::New { path } => keys::new_key(path)?,
+                KeyCommand::Passphrase { job, destination }
+                | KeyCommand::Recover { job, destination } => {
+                    let config = Config::load(&paths.config)?;
+                    let operation_lock = AppLock::exclusive(&paths.operation_lock)?;
+                    let result = if matches!(action, KeyCommand::Recover { .. }) {
+                        keys::recover(&config, job, destination.as_ref())
+                    } else {
+                        keys::passphrase(&config, job, destination.as_ref())
+                    };
+                    drop(operation_lock);
+                    result?
+                }
+            };
+            match output::format() {
+                Format::Json => output::emit_result(&report)?,
+                Format::Text => match (&action, &report.destination) {
+                    (KeyCommand::New { .. }, _) => println!(
+                        "wrote a new key file to {}; keep a copy of it, or set a passphrase, since a lost key cannot be made again",
+                        report.key_file
+                    ),
+                    (KeyCommand::Passphrase { .. }, Some(destination)) => {
+                        println!("the passphrase now opens {destination}");
+                    }
+                    (_, destination) => println!(
+                        "wrote a new key file to {}, it now opens {}",
+                        report.key_file,
+                        destination.as_deref().unwrap_or("the destination")
+                    ),
+                },
+            }
             Ok(ExitCode::SUCCESS)
         }
     }

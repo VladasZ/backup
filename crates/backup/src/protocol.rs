@@ -11,7 +11,7 @@ use crate::store::digest::{DIGEST_LEN, Digest};
 use crate::store::recipe::Recipe;
 
 pub const RESPONSE_PREFIX: &str = "BACKUP/1 ";
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 const MAX_FRAME: usize = 1024 * 1024;
 
 const DATA: u8 = 1;
@@ -100,6 +100,30 @@ pub enum AgentRequest {
         old: String,
         new: String,
     },
+    /// Opens a session that serves `FileRequest` lines until stdin closes.
+    /// The controller then runs the store itself, so the files of an
+    /// encrypted store are only ever moved here, never opened.
+    Files,
+}
+
+/// One request inside a `Files` session. Each is answered by one response
+/// line. `Write` is followed by frames of the file, and a successful `Read`
+/// answers with frames of the file after its response line.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+pub enum FileRequest {
+    Prepare { path: PathBuf },
+    Read { path: PathBuf },
+    Write { path: PathBuf },
+    List { directory: PathBuf, suffix: String },
+    NestedFiles { directory: PathBuf, suffix: String },
+    Exists { path: PathBuf },
+    Modified { path: PathBuf },
+    Remove { path: PathBuf },
+    Sweep { directory: PathBuf },
+    Size { path: PathBuf },
+    HoldsFiles { path: PathBuf },
+    MoveFolder { from: PathBuf, to: PathBuf },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

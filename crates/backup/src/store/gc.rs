@@ -7,8 +7,7 @@ use tracing::{info, warn};
 
 use super::Store;
 use super::digest::Digest;
-use super::files::{modified_before, remove_if_present};
-use super::index::{pack_path, read_pack, write_index};
+use super::index::{pack_path, write_index};
 use super::pack::extract;
 use crate::config::BackupJob;
 use crate::retention::retention_removals;
@@ -63,13 +62,14 @@ pub fn collect_garbage(mut store: Store) -> Result<Store> {
     }
     let cutoff = SystemTime::now() - YOUNG_PACK_AGE;
     let root = store.root().to_path_buf();
+    let storage = store.shared_storage();
     let mut dead = Vec::new();
     let mut sparse = Vec::new();
     {
         let index = store.index()?;
         let keeper = |id: &Digest| index.packs_of(id).into_iter().min();
         for pack in index.packs() {
-            if !modified_before(&pack_path(&root, &pack.id), cutoff)? {
+            if storage.folder().modified(&pack_path(&root, &pack.id))? >= cutoff {
                 continue;
             }
             let total: u64 = pack
@@ -111,7 +111,7 @@ pub fn collect_garbage(mut store: Store) -> Result<Store> {
                 continue;
             }
             if payload.is_none() {
-                payload = Some(read_pack(&pack_path(&root, &pack), pack));
+                payload = Some(writer.store.read_pack(pack));
             }
             let copied = match payload.as_ref() {
                 Some(Ok(payload)) => {
@@ -146,19 +146,22 @@ pub fn collect_garbage(mut store: Store) -> Result<Store> {
 /// entry is indexed again on the next load and cleaned up later.
 pub(super) fn retire_packs(mut store: Store, packs: &[Digest]) -> Result<Store> {
     let root = store.root().to_path_buf();
+    let storage = store.shared_storage();
     let index = store.index()?;
     for pack in packs {
         index.remove_pack(pack);
     }
-    let merged = write_index(&root, &index.packs())?;
+    let merged = write_index(&storage, &root, &index.packs())?;
     for file in index.files().to_vec() {
         if file != merged {
-            remove_if_present(&file)?;
+            storage.folder().remove_if_present(&file)?;
         }
     }
     index.replace_files(vec![merged]);
     for pack in packs {
-        remove_if_present(&pack_path(&root, pack))?;
+        storage
+            .folder()
+            .remove_if_present(&pack_path(&root, pack))?;
     }
     store.cached = None;
     Ok(store)

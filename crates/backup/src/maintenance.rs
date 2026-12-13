@@ -10,13 +10,14 @@ use chrono::{DateTime, Duration, Utc};
 use tracing::{error, info, warn};
 
 use crate::archive::parse_archive_name;
+use crate::config::{Config, Destination};
 use crate::destination;
 use crate::location::Location;
 use crate::lock::AppLock;
 use crate::repair::{destinations_with_peers, verify_destination};
 use crate::runner::Runner;
+use crate::ssh;
 use crate::state::State;
-use crate::{config::Config, ssh};
 
 pub const VERIFY_EVERY_DAYS: i64 = 7;
 // A verify that ended in an error is tried again after an hour, not a week.
@@ -35,7 +36,7 @@ const IMPORT_RETRY_HOURS: i64 = 24;
 // ticks never open the state database.
 #[derive(Default)]
 pub struct Maintenance {
-    imports: VecDeque<(Vec<Location>, String)>,
+    imports: VecDeque<(Vec<Destination>, String)>,
     next_scan: Option<DateTime<Utc>>,
     verified: HashMap<Location, DateTime<Utc>>,
     /// The destinations whose last verify ended in an error, read from the
@@ -66,8 +67,8 @@ pub fn due_verifies(config: &Config, state: &State, now: DateTime<Utc>) -> Resul
     let failed = failed_destinations(state)?;
     let mut due = Vec::new();
     for (destination, _) in destinations_with_peers(config) {
-        if let Some(last) = state.last_verified(&destination)?
-            && verify_due(last, failed.contains(&destination), now)
+        if let Some(last) = state.last_verified(&destination.location)?
+            && verify_due(last, failed.contains(&destination.location), now)
         {
             due.push(destination.to_string());
         }
@@ -89,15 +90,15 @@ impl Maintenance {
                 Verified::Done { failed } => {
                     let set = self.failed.get_or_insert_with(HashSet::new);
                     if failed {
-                        set.insert(destination.clone());
+                        set.insert(destination.location.clone());
                     } else {
-                        set.remove(&destination);
+                        set.remove(&destination.location);
                     }
-                    self.verified.insert(destination, now);
+                    self.verified.insert(destination.location, now);
                 }
                 Verified::NotReached => {
                     self.waiting
-                        .insert(destination, now + Duration::minutes(RETRY_MINUTES));
+                        .insert(destination.location, now + Duration::minutes(RETRY_MINUTES));
                 }
             }
             return Ok(true);
@@ -123,7 +124,7 @@ impl Maintenance {
             .collect();
         // The same archive usually sits in several destinations. They are
         // grouped by name so it is read once and written to all of them.
-        let mut groups: Vec<(Vec<Location>, String)> = Vec::new();
+        let mut groups: Vec<(Vec<Destination>, String)> = Vec::new();
         for (destination, _) in destinations_with_peers(&runner.config) {
             match destination::legacy(&destination) {
                 Ok(names) => {
@@ -161,38 +162,40 @@ impl Maintenance {
         &mut self,
         runner: &Runner,
         now: DateTime<Utc>,
-    ) -> Result<Option<(Location, Vec<Location>)>> {
+    ) -> Result<Option<(Destination, Vec<Destination>)>> {
         if self.failed.is_none() {
             self.failed = Some(failed_destinations(&runner.state)?);
         }
         for (destination, peers) in destinations_with_peers(&runner.config) {
-            if let Some(retry) = self.waiting.get(&destination).copied() {
+            if let Some(retry) = self.waiting.get(&destination.location).copied() {
                 let tried = retry - Duration::minutes(RETRY_MINUTES);
-                let reached = runner.reached_at(&destination).is_some_and(|at| at > tried);
+                let reached = runner
+                    .reached_at(&destination.location)
+                    .is_some_and(|at| at > tried);
                 if now < retry && !reached {
                     continue;
                 }
-                self.waiting.remove(&destination);
+                self.waiting.remove(&destination.location);
                 return Ok(Some((destination, peers)));
             }
-            let last = match self.verified.get(&destination) {
+            let last = match self.verified.get(&destination.location) {
                 Some(last) => *last,
                 None => {
-                    let last = match runner.state.last_verified(&destination)? {
+                    let last = match runner.state.last_verified(&destination.location)? {
                         Some(last) => last,
                         None => {
-                            runner.state.set_last_verified(&destination, now)?;
+                            runner.state.set_last_verified(&destination.location, now)?;
                             now
                         }
                     };
-                    self.verified.insert(destination.clone(), last);
+                    self.verified.insert(destination.location.clone(), last);
                     last
                 }
             };
             let failed = self
                 .failed
                 .as_ref()
-                .is_some_and(|failed| failed.contains(&destination));
+                .is_some_and(|failed| failed.contains(&destination.location));
             if verify_due(last, failed, now) {
                 return Ok(Some((destination, peers)));
             }
@@ -203,13 +206,13 @@ impl Maintenance {
 
 fn verify(
     runner: &mut Runner,
-    destination: &Location,
-    peers: &[Location],
+    destination: &Destination,
+    peers: &[Destination],
     now: DateTime<Utc>,
 ) -> Result<Verified> {
     // A destination that does not answer is not damaged and not a problem.
     // Its verify waits, see RETRY_MINUTES.
-    if let Location::Ssh(remote) = destination
+    if let Location::Ssh(remote) = &destination.location
         && !ssh::answers(remote)
     {
         info!(%destination, "the destination does not answer, its verify waits");
@@ -222,11 +225,13 @@ fn verify(
     // The attempt is recorded whatever the result, so a destination that
     // cannot be read is retried next week, not every second. What went wrong
     // stays in the state database for health to report.
-    runner.state.set_last_verified(destination, now)?;
+    runner.state.set_last_verified(&destination.location, now)?;
     let failed = outcome.is_err();
     match outcome {
         Ok(outcome) if outcome.problems.is_empty() => {
-            runner.state.set_verify_problem(destination, None)?;
+            runner
+                .state
+                .set_verify_problem(&destination.location, None)?;
             info!(%destination, packs = outcome.check.packs, repaired = outcome.repaired, "weekly verify finished");
         }
         Ok(outcome) => {
@@ -234,20 +239,20 @@ fn verify(
             error!(%destination, %problem, "weekly verify left damage it could not repair");
             runner
                 .state
-                .set_verify_problem(destination, Some(&problem))?;
+                .set_verify_problem(&destination.location, Some(&problem))?;
         }
         Err(verify_error) => {
             let problem = format!("{VERIFY_FAILED}{verify_error:#}");
             error!(%destination, %problem, "weekly verify failed");
             runner
                 .state
-                .set_verify_problem(destination, Some(&problem))?;
+                .set_verify_problem(&destination.location, Some(&problem))?;
         }
     }
     Ok(Verified::Done { failed })
 }
 
-fn import(runner: &mut Runner, destinations: &[Location], name: &str) -> Result<()> {
+fn import(runner: &mut Runner, destinations: &[Destination], name: &str) -> Result<()> {
     let operation_lock = AppLock::exclusive(&runner.paths.operation_lock)?;
     let imported = destination::import(destinations, name);
     drop(operation_lock);
@@ -260,7 +265,9 @@ fn import(runner: &mut Runner, destinations: &[Location], name: &str) -> Result<
                 "imported an old archive"
             );
             for destination in destinations {
-                runner.state.clear_import_failure(destination, name)?;
+                runner
+                    .state
+                    .clear_import_failure(&destination.location, name)?;
             }
         }
         Err(import_error) => {
@@ -269,7 +276,7 @@ fn import(runner: &mut Runner, destinations: &[Location], name: &str) -> Result<
             for destination in destinations {
                 runner
                     .state
-                    .record_import_failure(destination, name, &message)?;
+                    .record_import_failure(&destination.location, name, &message)?;
             }
         }
     }

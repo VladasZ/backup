@@ -1,11 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use croner::Cron;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::location::Location;
 
@@ -23,13 +24,81 @@ pub const ARCHIVE_EXTENSION: &str = "tar.lz4";
 pub struct BackupJob {
     pub name: String,
     pub source: Location,
-    pub destinations: Vec<Location>,
+    pub destinations: Vec<Destination>,
     pub cron: String,
     pub retention: Option<RetentionConfig>,
     pub pre: Option<String>,
 
     #[serde(default)]
     pub exclude: Vec<String>,
+}
+
+/// Where a job writes its backups. A destination with a key holds an
+/// encrypted store, which the key file opens. Everywhere else, in the state
+/// and in reports, a destination is named by its location alone.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct Destination {
+    pub location: Location,
+    pub key: Option<PathBuf>,
+}
+
+impl From<Location> for Destination {
+    fn from(location: Location) -> Self {
+        Self {
+            location,
+            key: None,
+        }
+    }
+}
+
+impl Display for Destination {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        Display::fmt(&self.location, formatter)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct EncryptedDestination {
+    path: Location,
+    key: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "a destination path, or a table with the path and key of an encrypted destination"
+)]
+enum RawDestination {
+    Plain(Location),
+    Encrypted(EncryptedDestination),
+}
+
+impl<'de> Deserialize<'de> for Destination {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match RawDestination::deserialize(deserializer)? {
+            RawDestination::Plain(location) => location.into(),
+            RawDestination::Encrypted(table) => Self {
+                location: table.path,
+                key: Some(table.key),
+            },
+        })
+    }
+}
+
+// A plain destination is written as its location alone, so stored state
+// whose destinations are plain strings keeps reading.
+impl Serialize for Destination {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.key {
+            None => self.location.serialize(serializer),
+            Some(key) => EncryptedDestination {
+                path: self.location.clone(),
+                key: key.clone(),
+            }
+            .serialize(serializer),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -54,10 +123,21 @@ impl Config {
     // idle and wait for a reload rather than refuse to start.
     pub fn validate(&self) -> Result<()> {
         let mut names = HashSet::new();
+        let mut keys: HashMap<&Location, &Option<PathBuf>> = HashMap::new();
         for job in &self.jobs {
             job.validate()?;
             if !names.insert(&job.name) {
                 bail!("duplicate backup job name {:?}", job.name);
+            }
+            // Jobs that share a destination share its store, which is
+            // either plain or opened by exactly one key.
+            for destination in &job.destinations {
+                let key = keys
+                    .entry(&destination.location)
+                    .or_insert(&destination.key);
+                if **key != destination.key {
+                    bail!("jobs that share destination {destination} must give it the same key");
+                }
             }
         }
         Ok(())
@@ -96,14 +176,23 @@ impl BackupJob {
             .with_context(|| format!("job {:?} has an invalid cron expression", self.name))?;
         let mut destinations = HashSet::new();
         for destination in &self.destinations {
-            if self.source == *destination || self.source.contains(destination) {
+            let location = &destination.location;
+            if self.source == *location || self.source.contains(location) {
                 bail!(
                     "job {:?} destination {destination} is inside its source",
                     self.name
                 );
             }
-            if !destinations.insert(destination) {
+            if !destinations.insert(location) {
                 bail!("job {:?} repeats destination {destination}", self.name);
+            }
+            if let Some(key) = &destination.key
+                && !key.is_absolute()
+            {
+                bail!(
+                    "job {:?} destination {destination} has a key file path that is not absolute",
+                    self.name
+                );
             }
         }
         if let Some(retention) = &self.retention {
@@ -126,6 +215,14 @@ impl BackupJob {
 
     pub fn schedule(&self) -> Result<Cron> {
         self.cron.parse().context("validated cron became invalid")
+    }
+
+    /// The destination of this job at `location`.
+    pub fn destination(&self, location: &Location) -> Result<&Destination> {
+        self.destinations
+            .iter()
+            .find(|destination| destination.location == *location)
+            .with_context(|| format!("job {:?} has no destination {location}", self.name))
     }
 }
 
@@ -159,7 +256,81 @@ impl RetentionConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::Config;
+    use std::path::PathBuf;
+
+    use super::{Config, Destination};
+    use crate::location::Location;
+
+    fn parse(destinations: &str) -> Config {
+        toml::from_str(&format!(
+            r#"
+[[backup]]
+name = "notes"
+source = "/source"
+destinations = [{destinations}]
+cron = "0 4 * * *"
+"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_destination_is_a_path_or_a_table_with_a_key() {
+        let config =
+            parse(r#""/plain", { path = "ssh://tunnel/srv/notes", key = "/keys/offsite.key" }"#);
+        config.validate().unwrap();
+        let destinations = &config.jobs[0].destinations;
+        assert_eq!(destinations[0].key, None);
+        assert_eq!(
+            destinations[1].key,
+            Some(PathBuf::from("/keys/offsite.key"))
+        );
+        assert_eq!(destinations[1].to_string(), "ssh://tunnel/srv/notes");
+    }
+
+    #[test]
+    fn a_plain_destination_serializes_as_the_old_string() {
+        let plain = Destination::from(Location::Local(PathBuf::from("/plain")));
+        assert_eq!(serde_json::to_string(&plain).unwrap(), r#""/plain""#);
+        let back: Destination = serde_json::from_str(r#""/plain""#).unwrap();
+        assert_eq!(back, plain);
+        let encrypted = Destination {
+            key: Some(PathBuf::from("/keys/a.key")),
+            ..plain
+        };
+        let json = serde_json::to_string(&encrypted).unwrap();
+        assert_eq!(json, r#"{"path":"/plain","key":"/keys/a.key"}"#);
+        assert_eq!(
+            serde_json::from_str::<Destination>(&json).unwrap(),
+            encrypted
+        );
+    }
+
+    #[test]
+    fn a_key_path_must_be_absolute_and_shared_folders_share_their_key() {
+        let relative = parse(r#"{ path = "/store", key = "offsite.key" }"#);
+        assert!(relative.validate().is_err());
+        assert!(
+            toml::from_str::<Config>(
+                r#"
+[[backup]]
+name = "notes"
+source = "/source"
+destinations = [{ path = "/store", key = "/keys/a.key", extra = 1 }]
+cron = "0 4 * * *"
+"#
+            )
+            .is_err()
+        );
+
+        let mut shared = parse(r#"{ path = "/store", key = "/keys/a.key" }"#);
+        let mut other = shared.jobs[0].clone();
+        other.name = "other".to_owned();
+        other.destinations[0].key = Some(PathBuf::from("/keys/b.key"));
+        shared.jobs.push(other);
+        let error = shared.validate().unwrap_err();
+        assert!(format!("{error:#}").contains("same key"));
+    }
 
     #[test]
     fn parses_multiple_jobs() {

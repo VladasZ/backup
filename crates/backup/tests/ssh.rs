@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -10,6 +11,7 @@ const IMAGE: &str = "backup-test-sshd:1";
 const CONTAINER: &str = "backup-test-sshd";
 const COPY_CONTAINER: &str = "backup-test-sshd-copy";
 const RENAME_CONTAINER: &str = "backup-test-sshd-rename";
+const ENCRYPTED_CONTAINER: &str = "backup-test-sshd-encrypted";
 const READY_WAIT: Duration = Duration::from_secs(60);
 
 fn workspace_root() -> PathBuf {
@@ -305,8 +307,9 @@ fn shim_path(sandbox: &Path) -> String {
     format!("{}:{existing}", sandbox.join("bin").display())
 }
 
-fn backup(sandbox: &Path, arguments: &[&str]) -> Output {
-    Command::new(BINARY)
+fn backup_command(sandbox: &Path, arguments: &[&str]) -> Command {
+    let mut command = Command::new(BINARY);
+    command
         .arg("--config")
         .arg(sandbox.join("config.toml"))
         .args(arguments)
@@ -314,9 +317,32 @@ fn backup(sandbox: &Path, arguments: &[&str]) -> Output {
         .env("XDG_CONFIG_HOME", sandbox.join("home"))
         .env("XDG_DATA_HOME", sandbox.join("state"))
         .env("XDG_STATE_HOME", sandbox.join("state"))
-        .env("PATH", shim_path(sandbox))
+        .env("PATH", shim_path(sandbox));
+    command
+}
+
+fn backup(sandbox: &Path, arguments: &[&str]) -> Output {
+    backup_command(sandbox, arguments)
         .output()
         .expect("run backup")
+}
+
+/// Runs backup with `input` on its standard input, the way a passphrase is
+/// given without a terminal.
+fn backup_with_input(sandbox: &Path, arguments: &[&str], input: &str) -> Output {
+    let mut child = backup_command(sandbox, arguments)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start backup");
+    child
+        .stdin
+        .take()
+        .expect("backup stdin")
+        .write_all(input.as_bytes())
+        .expect("write backup stdin");
+    child.wait_with_output().expect("wait for backup")
 }
 
 fn backup_ok(sandbox: &Path, arguments: &[&str]) -> String {
@@ -610,5 +636,160 @@ fn a_job_renames_its_backups_on_an_ssh_destination() {
     assert!(
         history.contains("new-job-"),
         "the history kept the old name:\n{history}"
+    );
+}
+
+fn noise(length: usize) -> Vec<u8> {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    (0..length)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect()
+}
+
+// Flips bytes in 4 of the 66 pieces of a sealed file, more than its 2 parity
+// pieces can heal, so only a copy from another destination repairs it.
+const DAMAGE_OFFSETS: [u64; 4] = [3000, 400_000, 900_000, 1_500_000];
+
+#[test]
+fn an_encrypted_ssh_destination_holds_nothing_readable_and_recovers_by_passphrase() {
+    if !docker_available() {
+        eprintln!("skipping: docker is not available");
+        return;
+    }
+
+    let sandbox = tempfile::tempdir().expect("create sandbox");
+    let root = sandbox.path().to_path_buf();
+    for directory in ["home", "state", "source", "destination", "restored"] {
+        fs::create_dir_all(root.join(directory)).expect("create sandbox directory");
+    }
+    let notes = "the secret line no host may read\n".repeat(500);
+    fs::write(root.join("source/notes.md"), &notes).expect("write notes");
+    fs::write(root.join("source/noise.bin"), noise(3 * 1024 * 1024)).expect("write noise");
+    let remote = RemoteHost::start(&root, ENCRYPTED_CONTAINER);
+
+    let key = root.join("home/offsite.key");
+    let key_path = key.to_str().expect("key path").to_owned();
+    backup_ok(&root, &["key", "new", &key_path]);
+    let local = root.join("destination");
+    let encrypted = remote.uri("/srv/vault");
+    let write = |destinations: &str| {
+        let body = format!(
+            r#"[[backup]]
+name = "vault"
+source = "{}"
+destinations = [{destinations}]
+cron = "0 2 * * *"
+"#,
+            root.join("source").display()
+        );
+        fs::write(root.join("config.toml"), body).expect("write configuration");
+    };
+    let encrypted_entry = format!(r#"{{ path = "{encrypted}", key = "{key_path}" }}"#);
+    write(&format!(r#""{}", {encrypted_entry}"#, local.display()));
+    backup_ok(&root, &["run", "vault"]);
+
+    let stored = remote.exec("ls /srv/vault");
+    for name in ["index", "keyring", "keyring.copy", "packs", "recipes"] {
+        assert!(
+            stored.contains(name),
+            "the remote store lacks {name}: {stored}"
+        );
+    }
+    let hex = fs::read_to_string(&key)
+        .expect("read key")
+        .trim()
+        .to_owned();
+    assert_eq!(
+        remote.exec("grep -rlaF 'the secret line' /srv /root || true"),
+        "",
+        "a remote file holds the source text"
+    );
+    assert_eq!(
+        remote.exec(&format!("grep -rlaF '{hex}' /srv /root || true")),
+        "",
+        "a remote file holds the key"
+    );
+    let listed = backup_ok(&root, &["--json", "list", "vault"]);
+    assert_eq!(listed.matches("\"destination\"").count(), 2, "{listed}");
+    let usage = backup_ok(&root, &["--json", "usage", "vault"]);
+    assert!(!usage.contains("\"bytes\":null"), "{usage}");
+
+    let remote_pack = remote.exec("find /srv/vault/packs -name '*.pack' -size +2M | head -1");
+    assert!(!remote_pack.is_empty(), "no large pack on the remote");
+    for offset in DAMAGE_OFFSETS {
+        remote.exec(&format!(
+            "printf '\\377\\377\\377\\377' | dd of={remote_pack} bs=1 seek={offset} conv=notrunc 2>/dev/null"
+        ));
+    }
+    backup_ok(&root, &["verify", "vault"]);
+    assert_eq!(
+        remote.exec(&format!("test -e {remote_pack} || echo replaced")),
+        "replaced",
+        "verify kept the damaged remote pack"
+    );
+
+    let local_pack = fs::read_dir(local.join("packs"))
+        .expect("read local packs")
+        .flat_map(|shard| fs::read_dir(shard.expect("shard").path()).expect("read shard"))
+        .map(|entry| entry.expect("pack").path())
+        .find(|path| fs::metadata(path).expect("pack size").len() > 2 * 1024 * 1024)
+        .expect("no large local pack");
+    let mut bytes = fs::read(&local_pack).expect("read local pack");
+    for offset in DAMAGE_OFFSETS {
+        bytes[usize::try_from(offset).expect("offset")] ^= 0xff;
+    }
+    fs::write(&local_pack, bytes).expect("damage local pack");
+    backup_ok(&root, &["verify", "vault"]);
+    assert!(!local_pack.exists(), "verify kept the damaged local pack");
+
+    let set = backup_with_input(
+        &root,
+        &["key", "passphrase", "vault"],
+        "a long test passphrase\n",
+    );
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+
+    // A fresh machine: no state, no key file, only the remote copy and the
+    // passphrase.
+    fs::remove_file(&key).expect("lose the key file");
+    fs::remove_dir_all(root.join("state")).expect("drop the state");
+    write(&encrypted_entry);
+    let wrong = backup_with_input(&root, &["key", "recover", "vault"], "not the passphrase\n");
+    assert!(!wrong.status.success(), "a wrong passphrase was accepted");
+    assert!(!key.exists(), "a failed recover left a key file");
+    let recovered = backup_with_input(
+        &root,
+        &["key", "recover", "vault"],
+        "a long test passphrase\n",
+    );
+    assert!(
+        recovered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    assert_ne!(fs::read_to_string(&key).expect("read new key").trim(), hex);
+    let target = root.join("restored/vault");
+    backup_ok(
+        &root,
+        &[
+            "restore",
+            "vault",
+            "--to",
+            target.to_str().expect("restore path"),
+            "--yes",
+        ],
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("notes.md")).expect("read restored notes"),
+        notes
     );
 }

@@ -1,16 +1,15 @@
 use std::collections::HashMap;
-use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use super::digest::Digest;
-use super::files::{list, read, sweep_stale_partials, write_atomic};
+use super::folder::Folder;
 use super::pack::{PackEntry, read_directory};
-use super::seal::{seal, unseal};
+use super::storage::Storage;
+use crate::crypt::Kind;
 
 pub const PACKS: &str = "packs";
 pub const INDEX: &str = "index";
@@ -34,12 +33,13 @@ pub struct Index {
 }
 
 impl Index {
-    pub fn load(root: &Path) -> Result<Self> {
+    pub fn load(storage: &Storage, root: &Path) -> Result<Self> {
+        let folder = storage.folder();
         let mut index = Self::default();
         let directory = root.join(INDEX);
-        sweep_stale_partials(&directory);
-        for path in list(&directory, INDEX_SUFFIX)? {
-            match read_index_file(&path) {
+        folder.sweep_stale_partials(&directory)?;
+        for path in folder.list(&directory, INDEX_SUFFIX)? {
+            match read_index_file(storage, &path) {
                 Ok(packs) => {
                     for pack in packs {
                         index.add(pack);
@@ -52,11 +52,11 @@ impl Index {
             index.files.push(path);
         }
         let mut recovered = Vec::new();
-        for (id, path) in pack_files(root)? {
+        for (id, path) in pack_files(folder, root)? {
             if index.packs.contains_key(&id) {
                 continue;
             }
-            match read_pack(&path, id) {
+            match read_pack(storage, &path, id) {
                 Ok(payload) => {
                     let pack = IndexedPack {
                         id,
@@ -72,7 +72,7 @@ impl Index {
         }
         if !recovered.is_empty() {
             info!(root = %root.display(), packs = recovered.len(), "indexed packs that no index file listed");
-            let path = write_index(root, &recovered)?;
+            let path = write_index(storage, root, &recovered)?;
             index.files.push(path);
         }
         Ok(index)
@@ -171,66 +171,38 @@ pub fn pack_path(root: &Path, id: &Digest) -> PathBuf {
         .join(format!("{hex}{PACK_SUFFIX}"))
 }
 
-pub fn write_index(root: &Path, packs: &[IndexedPack]) -> Result<PathBuf> {
+pub fn write_index(storage: &Storage, root: &Path, packs: &[IndexedPack]) -> Result<PathBuf> {
     let payload = serde_json::to_vec(packs).context("encode index")?;
+    let sealed = storage.seal(Kind::Index, "", &payload)?;
     let path = root
         .join(INDEX)
-        .join(format!("{}{INDEX_SUFFIX}", Digest::of(&payload).to_hex()));
-    write_atomic(&path, &seal(&payload)?)?;
+        .join(format!("{}{INDEX_SUFFIX}", sealed.id.to_hex()));
+    storage.folder().write_atomic(&path, &sealed.bytes)?;
     Ok(path)
 }
 
 /// The pack payload, checked against the name it is stored under. A pack
 /// that needed parity repair is rewritten healed.
-pub fn read_pack(path: &Path, id: Digest) -> Result<Vec<u8>> {
-    let unsealed = unseal(&read(path)?).with_context(|| format!("unseal {}", path.display()))?;
-    if Digest::of(&unsealed.payload) != id {
-        bail!("pack {} does not match its name", path.display());
-    }
-    if unsealed.repaired > 0 {
-        warn!(path = %path.display(), pieces = unsealed.repaired, "repaired a damaged pack from its parity");
-        write_atomic(path, &seal(&unsealed.payload)?)?;
-    }
-    Ok(unsealed.payload)
+pub fn read_pack(storage: &Storage, path: &Path, id: Digest) -> Result<Vec<u8>> {
+    storage.read(path, Kind::Pack, "", Some(id))
 }
 
-fn read_index_file(path: &Path) -> Result<Vec<IndexedPack>> {
-    let unsealed = unseal(&read(path)?).with_context(|| format!("unseal {}", path.display()))?;
-    let packs = serde_json::from_slice(&unsealed.payload)
-        .with_context(|| format!("decode {}", path.display()))?;
-    if unsealed.repaired > 0 {
-        warn!(path = %path.display(), pieces = unsealed.repaired, "repaired a damaged index file from its parity");
-        write_atomic(path, &seal(&unsealed.payload)?)?;
-    }
-    Ok(packs)
+fn read_index_file(storage: &Storage, path: &Path) -> Result<Vec<IndexedPack>> {
+    let payload = storage.read(path, Kind::Index, "", None)?;
+    serde_json::from_slice(&payload).with_context(|| format!("decode {}", path.display()))
 }
 
-pub fn pack_files(root: &Path) -> Result<Vec<(Digest, PathBuf)>> {
-    let packs = root.join(PACKS);
-    let shards = match fs::read_dir(&packs) {
-        Ok(shards) => shards,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => {
-            return Err(error).with_context(|| format!("read directory {}", packs.display()));
-        }
-    };
+pub fn pack_files(folder: &dyn Folder, root: &Path) -> Result<Vec<(Digest, PathBuf)>> {
     let mut found = Vec::new();
-    for shard in shards {
-        let shard = shard.with_context(|| format!("read directory {}", packs.display()))?;
-        if !shard.file_type()?.is_dir() {
-            continue;
-        }
-        sweep_stale_partials(&shard.path());
-        for path in list(&shard.path(), PACK_SUFFIX)? {
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_suffix(PACK_SUFFIX))
-                .map(str::to_owned);
-            match name.as_deref().map(Digest::parse) {
-                Some(Ok(id)) => found.push((id, path)),
-                _ => warn!(path = %path.display(), "ignoring a pack file with an unexpected name"),
-            }
+    for path in folder.nested_files(&root.join(PACKS), PACK_SUFFIX)? {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(PACK_SUFFIX))
+            .map(str::to_owned);
+        match name.as_deref().map(Digest::parse) {
+            Some(Ok(id)) => found.push((id, path)),
+            _ => warn!(path = %path.display(), "ignoring a pack file with an unexpected name"),
         }
     }
     found.sort();

@@ -1,7 +1,8 @@
 //! A pack holds many chunks. Its payload is the stored chunks back to back,
 //! then a JSON directory of them, then the directory length as 8 bytes. The
 //! payload is sealed with parity, and the pack is named by the blake3 of its
-//! payload, so the index can always be rebuilt from the packs alone.
+//! stored payload, so the index can always be rebuilt from the packs alone. In
+//! an encrypted store the stored payload is the encrypted one.
 //!
 //! The directory carries a random salt, so two packs never share a name even
 //! when they hold the same chunks. Without it, a repair that rewrites the
@@ -13,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::digest::Digest;
-use super::seal::seal;
+use super::storage::Storage;
+use crate::crypt::Kind;
 
 pub const PACK_TARGET: usize = 32 * 1024 * 1024;
 const LENGTH_LEN: usize = 8;
@@ -69,7 +71,7 @@ impl PackBuilder {
         Ok(())
     }
 
-    pub fn seal(mut self) -> Result<SealedPack> {
+    pub fn seal(mut self, storage: &Storage) -> Result<SealedPack> {
         let directory = Directory {
             salt: Uuid::new_v4(),
             entries: self.entries,
@@ -78,9 +80,10 @@ impl PackBuilder {
         self.payload.extend_from_slice(&encoded);
         self.payload
             .extend_from_slice(&u64::try_from(encoded.len())?.to_le_bytes());
+        let sealed = storage.seal(Kind::Pack, "", &self.payload)?;
         Ok(SealedPack {
-            id: Digest::of(&self.payload),
-            bytes: seal(&self.payload)?,
+            id: sealed.id,
+            bytes: sealed.bytes,
             entries: directory.entries,
         })
     }
@@ -121,9 +124,17 @@ pub fn extract(payload: &[u8], entry: &PackEntry) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::{PackBuilder, extract, read_directory};
     use crate::store::digest::Digest;
+    use crate::store::folder::LocalFolder;
     use crate::store::seal::unseal;
+    use crate::store::storage::Storage;
+
+    fn plain() -> Storage {
+        Storage::plain(Arc::new(LocalFolder))
+    }
 
     #[test]
     fn chunks_come_back_out_of_a_sealed_pack() {
@@ -134,7 +145,7 @@ mod tests {
         let mut builder = PackBuilder::default();
         builder.add(Digest::of(&text), &text).unwrap();
         builder.add(Digest::of(&noise), &noise).unwrap();
-        let pack = builder.seal().unwrap();
+        let pack = builder.seal(&plain()).unwrap();
 
         let payload = unseal(&pack.bytes).unwrap().payload;
         assert_eq!(Digest::of(&payload), pack.id);
@@ -149,7 +160,7 @@ mod tests {
         let seal_one = || {
             let mut builder = PackBuilder::default();
             builder.add(Digest::of(b"same"), b"same").unwrap();
-            builder.seal().unwrap().id
+            builder.seal(&plain()).unwrap().id
         };
         assert_ne!(seal_one(), seal_one());
     }
@@ -158,7 +169,7 @@ mod tests {
     fn a_chunk_under_the_wrong_id_is_rejected() {
         let mut builder = PackBuilder::default();
         builder.add(Digest::of(b"other"), b"chunk").unwrap();
-        let pack = builder.seal().unwrap();
+        let pack = builder.seal(&plain()).unwrap();
         let payload = unseal(&pack.bytes).unwrap().payload;
         let entries = read_directory(&payload).unwrap();
         assert!(extract(&payload, &entries[0]).is_err());

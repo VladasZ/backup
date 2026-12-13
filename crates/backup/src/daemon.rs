@@ -314,7 +314,7 @@ mod tests {
         let job = BackupJob {
             name: "documents".to_owned(),
             source: Location::Local(PathBuf::from("/source")),
-            destinations: vec![Location::Local(PathBuf::from("/destination"))],
+            destinations: vec![Location::Local(PathBuf::from("/destination")).into()],
             cron: "0 2 * * *".to_owned(),
             retention: None,
             pre: None,
@@ -339,7 +339,7 @@ mod tests {
         let job = BackupJob {
             name: "hourly".to_owned(),
             source: Location::Local(PathBuf::from("/source")),
-            destinations: vec![Location::Local(PathBuf::from("/destination"))],
+            destinations: vec![Location::Local(PathBuf::from("/destination")).into()],
             cron: "0 * * * *".to_owned(),
             retention: None,
             pre: None,

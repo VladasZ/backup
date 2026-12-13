@@ -9,7 +9,7 @@ use serde::Serialize;
 use tracing::info;
 
 use crate::archive::parse_archive_name;
-use crate::config::{Config, check_job_name};
+use crate::config::{Config, Destination, check_job_name};
 use crate::destination;
 use crate::location::Location;
 use crate::state::State;
@@ -57,13 +57,17 @@ pub fn rename(config: &Config, state: &State, old: &str, new: &str) -> Result<Jo
         let report = destination::rename(from, to, old, new)?;
         info!(job = old, renamed_to = new, from = %from, to = %to, moved = report.moved, recipes = report.recipes, "renamed a store");
         destinations.push(RenamedDestination {
-            from: from.clone(),
-            to: to.clone(),
+            from: from.location.clone(),
+            to: to.location.clone(),
             moved: report.moved,
             recipes: report.recipes,
         });
     }
-    state.rename_job(old, new, &moves)?;
+    let locations: Vec<_> = moves
+        .iter()
+        .map(|(from, to)| (from.location.clone(), to.location.clone()))
+        .collect();
+    state.rename_job(old, new, &locations)?;
     Ok(JobRename {
         job: old.to_owned(),
         renamed_to: new.to_owned(),
@@ -73,7 +77,7 @@ pub fn rename(config: &Config, state: &State, old: &str, new: &str) -> Result<Jo
 
 /// Each destination of the job paired with its folder under the new name. A
 /// folder named after the job follows the name, a shared one stays.
-fn moves(config: &Config, old: &str, new: &str) -> Result<Vec<(Location, Location)>> {
+fn moves(config: &Config, old: &str, new: &str) -> Result<Vec<(Destination, Destination)>> {
     let find = |name: &str| config.jobs.iter().find(|job| job.name == name);
     match (find(old), find(new)) {
         (Some(_), Some(_)) => bail!("the configuration has both {old} and {new}"),
@@ -91,9 +95,12 @@ fn moves(config: &Config, old: &str, new: &str) -> Result<Vec<(Location, Locatio
     }
 }
 
-fn follow(destination: &Location, from: &str, to: &str) -> Location {
-    if destination.folder_name() == Some(from) {
-        destination.sibling(to)
+fn follow(destination: &Destination, from: &str, to: &str) -> Destination {
+    if destination.location.folder_name() == Some(from) {
+        Destination {
+            location: destination.location.sibling(to),
+            key: destination.key.clone(),
+        }
     } else {
         destination.clone()
     }
